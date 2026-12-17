@@ -1,0 +1,65 @@
+name: Synthetic handoff
+on:
+  push:
+    branches: [trial/two-stage-01]
+permissions:
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'dadeqq/lynx360-signing-lab' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          github-token: ${{ github.token }}
+          run-id: '50031467606'
+          artifact-ids: '17105425115'
+          path: incoming
+          merge-multiple: true
+      - name: Check handoff and simulate interrupted publication
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import subprocess
+          from pathlib import Path
+
+          folder = Path("incoming")
+          names = ["public.pem", "sample.sig", "sample.txt"]
+          if sorted(p.name for p in folder.iterdir()) != names:
+              raise ValueError("unexpected contents")
+          parts = [(folder / name).read_bytes() for name in names]
+          digest = hashlib.sha256(b"".join(parts)).hexdigest()
+          if digest != "25c915fdfbd7ce1af4deca54cbcda42cb44daab2094eab0b1dd1cb38ee1806cf":
+              raise ValueError("unexpected fixture")
+          def valid(data):
+              return subprocess.run(["openssl", "dgst", "-sha256", "-verify", folder / names[0],
+                                     "-signature", folder / names[1]], input=data,
+                                    capture_output=True).returncode == 0
+          sample = parts[-1]
+          if not valid(sample) or valid(sample + b"!"):
+              raise ValueError("signature test failed")
+          store = Path("scratch")
+          store.mkdir()
+          def reconcile():
+              return sorted(p.name for p in store.iterdir()) == names and all(
+                  (store / n).read_bytes() == b for n, b in zip(names, parts))
+          (store / names[0]).write_bytes(parts[0])
+          if reconcile():
+              raise ValueError("partial set accepted")
+          for name, data in zip(names[1:], parts[1:]):
+              (store / name).write_bytes(data)
+          if not reconcile():
+              raise ValueError("readback failed")
+          print(json.dumps({"sha256": digest, "tamper": "denied", "partial": "denied",
+                            "complete": "confirmed", "repeat_writes": 0}))
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: verified-synthetic-sample
+          path: |
+            scratch/public.pem
+            scratch/sample.sig
+            scratch/sample.txt
+          retention-days: 1
+          if-no-files-found: error
