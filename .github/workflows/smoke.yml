@@ -1,0 +1,86 @@
+name: Disposable signing experiment
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+concurrency:
+  group: signing-lab-v1
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: github.repository == 'dadeqq/lynx360-signing-lab' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Generate two unrelated fixtures and check isolation
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import tempfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          if os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+              raise SystemExit("Use a fresh experiment")
+          os.umask(0o077)
+          run = int(os.environ["GITHUB_RUN_ID"])
+
+          def fixture(index):
+              message = f"DEMO ONLY | run {run} | sample {index}\n".encode("ascii")
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
+                  key = Path(temp) / "temporary.pem"
+                  subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+                                  "rsa_keygen_bits:3072", "-out", key], check=True,
+                                 stderr=subprocess.DEVNULL)
+                  public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout"])
+                  signature = subprocess.check_output(
+                      ["openssl", "dgst", "-sha256", "-sign", key], input=message)
+              return message, public, signature
+
+          def verify(folder, message):
+              result = subprocess.run(["openssl", "dgst", "-sha256", "-verify", folder / "public.pem",
+                                       "-signature", folder / "sample.sig"], input=message,
+                                      capture_output=True)
+              if result.returncode == 0:
+                  return True
+              if result.returncode == 1 and b"Verification failure" in result.stdout:
+                  return False
+              raise SystemExit("Unexpected verification error")
+
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              samples = list(pool.map(fixture, [1, 2]))
+          if samples[0][1] == samples[1][1]:
+              raise SystemExit("Expected distinct public keys")
+          for i, (message, public, signature) in enumerate(samples):
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
+                  folder = Path(temp)
+                  (folder / "public.pem").write_bytes(public)
+                  (folder / "sample.sig").write_bytes(signature)
+                  if not verify(folder, message):
+                      raise SystemExit("Valid signature rejected")
+                  if verify(folder, b"X" + message[1:]) or verify(folder, samples[1-i][0]):
+                      raise SystemExit("Wrong message accepted")
+                  (folder / "public.pem").write_bytes(samples[1-i][1])
+                  if verify(folder, message):
+                      raise SystemExit("Wrong public key accepted")
+
+          output = Path("demo")
+          output.mkdir()
+          for name, data in zip(("sample.txt", "public.pem", "sample.sig"), samples[0]):
+              (output / name).write_bytes(data)
+          print("PASS: 2 valid signatures; 2 edits, 2 swapped messages and 2 swapped keys rejected.")
+
+      - name: Upload the public sample only
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: synthetic-sample-${{ github.run_id }}
+          path: |
+            demo/sample.txt
+            demo/public.pem
+            demo/sample.sig
+          if-no-files-found: error
+          retention-days: 1
